@@ -971,6 +971,93 @@ class LMCacheMPSchedulerAdapter:
         if lookup is not None:
             lookup.close()
 
+    # ------------------------------------------------------------------
+    # Warm (NO_LOCK) eager prefetch
+    # ------------------------------------------------------------------
+
+    _WARM_PREFIX = "warm::"
+
+    def submit_warm_lookup(
+        self,
+        request_id: str,
+        packed_token_ids: bytes,
+        cache_salt: str = "",
+        request_configs: dict[str, Any] | None = None,
+        reserve_last_token: bool = False,
+        include_unfull_chunk: bool = False,
+    ) -> bool:
+        """Submit a fire-and-forget NO_LOCK prefetch to warm L1.
+
+        Like :meth:`maybe_submit_lookup_request` but uses a synthetic
+        ``warm::{request_id}`` so it does not block the real LOCK-mode
+        lookup.  The server uses ``PrefetchLockMode.NO_LOCK``, so the
+        loaded data is promoted to L1 resident immediately and the
+        staging buffer is freed, reducing L1 pressure under concurrency.
+
+        Args:
+            request_id: The real vLLM request ID.
+            packed_token_ids: Packed token IDs to look up.
+            cache_salt: Per-user isolation salt.
+            request_configs: Optional request configs (the NO_LOCK hint
+                is added automatically).
+            reserve_last_token: Whether to exclude the final token.
+            include_unfull_chunk: Whether to include the unfull tail.
+
+        Returns:
+            True if the warm lookup was submitted.
+        """
+        self._ensure_heartbeat_started()
+
+        if not self.is_healthy:
+            return False
+
+        warm_id = f"{self._WARM_PREFIX}{request_id}"
+        if warm_id in self._lookups:
+            return False
+
+        warm_configs = dict(request_configs or {})
+        warm_configs["lmcache.prefetch.lock_mode"] = "no_lock"
+
+        lookup_tokens = max(
+            0, num_packed_tokens(packed_token_ids) - int(reserve_last_token)
+        )
+        aligned_end = (
+            lookup_tokens // self.lmcache_tokens_per_chunk
+        ) * self.lmcache_tokens_per_chunk
+        end = lookup_tokens if include_unfull_chunk else aligned_end
+
+        key = self._create_key(
+            packed_token_ids,
+            start=0,
+            end=end,
+            request_id=warm_id,
+            cache_salt=cache_salt,
+            request_configs=warm_configs,
+        ).no_worker_id_version()
+
+        lookup = LookupState(
+            key,
+            self.req_clients,
+            tp_size=self.tp_size,
+            tokens_per_chunk=self.lmcache_tokens_per_chunk,
+            timeout=self._mq_timeout,
+            blocking_lookup=False,
+        )
+        self._lookups[warm_id] = lookup
+        lookup.submit()
+        return True
+
+    def cleanup_warm_lookup(self, request_id: str) -> None:
+        """Clean up a warm lookup for a finished request.
+
+        Args:
+            request_id: The real vLLM request ID (not the warm:: prefixed one).
+        """
+        warm_id = f"{self._WARM_PREFIX}{request_id}"
+        lookup = self._lookups.pop(warm_id, None)
+        if lookup is not None:
+            lookup.close()
+
     def reset_cache(self) -> bool:
         """Ask every backing LMCache server to best-effort clear idle cache.
 

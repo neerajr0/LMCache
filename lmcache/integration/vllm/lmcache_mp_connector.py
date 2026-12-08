@@ -1639,7 +1639,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         return need_to_load, need_to_load > 0
 
     def on_new_request(self, request: "Request") -> None:
-        """Submit an LMCache lookup when a request enters the waiting queue.
+        """Submit a warm NO_LOCK LMCache lookup when a request enters the
+        waiting queue, so the RDMA-loaded data lands in L1 as resident
+        cache without holding staging buffers.  The real LOCK-mode lookup
+        fires later in ``get_num_new_matched_tokens`` and finds L1 hits.
 
         Also track the request when snapshots are enabled.
 
@@ -1654,9 +1657,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return
 
         tracker = self._get_or_create_request_tracker(request)
-        if tracker.lookup_started_at is None:
-            tracker.lookup_started_at = time.monotonic()
-        self.scheduler_adapter.maybe_submit_lookup_request(
+        self.scheduler_adapter.submit_warm_lookup(
             request.request_id,
             packed_token_ids=tracker.packed_token_ids(),
             cache_salt=tracker.cache_salt,
@@ -1913,6 +1914,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # consumed (update_state_after_alloc never ran for it). Both the eager
         # and the lazy path need this, so it runs before they diverge.
         self.scheduler_adapter.cleanup_lookup_result(request.request_id)
+        # Also clean up any warm (NO_LOCK) eager prefetch for this request.
+        self.scheduler_adapter.cleanup_warm_lookup(request.request_id)
 
         if self.lazy_offload:
             # Blocks return to the free queue (False) and remain observable;

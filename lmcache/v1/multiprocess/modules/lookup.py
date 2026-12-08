@@ -16,6 +16,7 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     ObjectKey,
     PrefetchHandle,
+    PrefetchLockMode,
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
@@ -518,6 +519,16 @@ class LookupModule(DiscoverableModule):
                 )
             )
 
+        # A "no_lock" hint from the client (e.g. eager prefetch) makes
+        # the loaded data immediately evictable, releasing L1 staging
+        # pressure so more concurrent RDMA fetches can be admitted.
+        lock_mode = (
+            PrefetchLockMode.NO_LOCK
+            if (key.request_configs or {}).get("lmcache.prefetch.lock_mode")
+            == "no_lock"
+            else PrefetchLockMode.LOCK
+        )
+
         spec = PrefetchTaskSpec(
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
@@ -527,6 +538,7 @@ class LookupModule(DiscoverableModule):
                 attn_desc,
                 shard_replication_desc,
             ),
+            lock_mode=lock_mode,
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
